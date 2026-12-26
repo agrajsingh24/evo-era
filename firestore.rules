@@ -1,0 +1,42 @@
+rules_version = '2';
+// DRAFT. Not tested against the emulator. Run it there before using live mode.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function uid() { return request.auth.uid; }
+    function officer() { return request.auth != null && exists(/databases/$(database)/documents/admins/$(uid())); }
+    function worker() { return request.auth != null && exists(/databases/$(database)/documents/workers/$(uid())) && get(/databases/$(database)/documents/workers/$(uid())).data.approved == true; }
+    function now() { return request.resource.data; }
+    function old() { return resource.data; }
+    function onlyChanges(keys) { return now().diff(old()).affectedKeys().hasOnly(keys); }
+
+    match /admins/{id} { allow read: if request.auth != null && uid() == id; allow write: if false; }
+    match /users/{id} { allow read, create, update: if request.auth != null && uid() == id; }
+    match /workers/{id} {
+      allow read: if request.auth != null && (uid() == id || officer());
+      // An officer has to approve each crew account.
+      allow create: if request.auth != null && uid() == id && !('approved' in now());
+      allow update: if officer() || (request.auth != null && uid() == id && !now().diff(old()).affectedKeys().hasAny(['approved', 'role']));
+    }
+    match /pickups/{id} {
+      allow read: if request.auth != null && (old().citizenId == uid() || worker() || officer());
+      allow create: if request.auth != null && now().citizenId == uid() && now().status in ['Pending', 'Scheduled'];
+      allow update: if worker() && onlyChanges(['status', 'assignedWorkerId', 'assignedDriverName', 'completedAt', 'rewardEarned'])
+        && ((old().status in ['Pending', 'Scheduled'] && now().status == 'Assigned') || (old().status == 'Assigned' && now().status == 'Completed'));
+    }
+    match /evoera_reports/{id} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null && now().status == 'open' && now().claims == 0
+        && ((now().source == 'citizen' && now().citizenId == uid() && now().followers == [uid()]) || (now().source == 'drone' && officer()));
+      allow update: if request.auth != null && (
+        // follow
+        (old().status == 'open' && now().status == 'open' && onlyChanges(['followers', 'timeline', 'updatedAt']) && now().followers.toSet() == old().followers.toSet().union([uid()].toSet()))
+        // crew claims a fix
+        || (worker() && old().status == 'open' && now().status in ['review', 'confirm'] && now().claim.workerId == uid() && onlyChanges(['status', 'claim', 'claims', 'timeline', 'updatedAt']))
+        // officer decides
+        || (officer() && old().status == 'review' && now().status in ['open', 'confirm'] && onlyChanges(['status', 'timeline', 'updatedAt']))
+        // resident answers
+        || (old().status == 'confirm' && now().status in ['verified', 'open'] && old().claim.workerId != uid() && (uid() in old().followers || old().source == 'drone')
+            && onlyChanges(['status', 'verifiedAt', 'reopened', 'timeline', 'updatedAt'])));
+    }
+  }
+}
